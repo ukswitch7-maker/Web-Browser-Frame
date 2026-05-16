@@ -35,9 +35,9 @@ import { format } from "date-fns";
 export default function BrowserHome() {
   const queryClient = useQueryClient();
   
-  const [inputUrl, setInputUrl] = useState("https://www.google.com");
-  const [activeUrl, setActiveUrl] = useState("https://www.google.com");
-  const [historyStack, setHistoryStack] = useState<string[]>(["https://www.google.com"]);
+  const [inputUrl, setInputUrl] = useState("https://en.wikipedia.org");
+  const [activeUrl, setActiveUrl] = useState("https://en.wikipedia.org");
+  const [historyStack, setHistoryStack] = useState<string[]>(["https://en.wikipedia.org"]);
   const [historyIndex, setHistoryIndex] = useState(0);
   const [proxyData, setProxyData] = useState<ProxyResponse | null>(null);
   const [isNavigating, setIsNavigating] = useState(false);
