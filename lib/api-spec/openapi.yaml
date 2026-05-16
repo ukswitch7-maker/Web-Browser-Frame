@@ -10,6 +10,8 @@ servers:
 tags:
   - name: health
     description: Health operations
+  - name: proxy
+    description: Browser proxy operations
 paths:
   /healthz:
     get:
@@ -24,6 +26,144 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+  /proxy/fetch:
+    post:
+      operationId: proxyFetch
+      tags: [proxy]
+      summary: Fetch a URL through the proxy
+      description: Fetches a remote URL and returns the content with modified headers for embedding
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProxyRequest"
+      responses:
+        "200":
+          description: Proxy response metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyResponse"
+        "400":
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /proxy/screenshot:
+    post:
+      operationId: proxyScreenshot
+      tags: [proxy]
+      summary: Get a screenshot/preview of a URL
+      description: Returns metadata about a URL including title and favicon
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScreenshotRequest"
+      responses:
+        "200":
+          description: URL metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UrlMeta"
+        "400":
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /proxy/bookmarks:
+    get:
+      operationId: getBookmarks
+      tags: [proxy]
+      summary: Get all bookmarks
+      responses:
+        "200":
+          description: List of bookmarks
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Bookmark"
+    post:
+      operationId: createBookmark
+      tags: [proxy]
+      summary: Add a bookmark
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BookmarkInput"
+      responses:
+        "201":
+          description: Created bookmark
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Bookmark"
+  /proxy/bookmarks/{id}:
+    delete:
+      operationId: deleteBookmark
+      tags: [proxy]
+      summary: Delete a bookmark
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "204":
+          description: Deleted
+  /proxy/history:
+    get:
+      operationId: getBrowsingHistory
+      tags: [proxy]
+      summary: Get recent browsing history
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+      responses:
+        "200":
+          description: List of history entries
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/HistoryEntry"
+    post:
+      operationId: addHistoryEntry
+      tags: [proxy]
+      summary: Add a history entry
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HistoryInput"
+      responses:
+        "201":
+          description: Created history entry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HistoryEntry"
 components:
   schemas:
     HealthStatus:
@@ -33,4 +173,101 @@ components:
           type: string
       required:
         - status
-
+    ProxyRequest:
+      type: object
+      required: [url]
+      properties:
+        url:
+          type: string
+          description: The URL to fetch through the proxy
+    ProxyResponse:
+      type: object
+      required: [proxyUrl, originalUrl, canEmbed]
+      properties:
+        proxyUrl:
+          type: string
+          description: The URL to use in the iframe src (the proxied version)
+        originalUrl:
+          type: string
+          description: The original requested URL
+        canEmbed:
+          type: boolean
+          description: Whether the site can be embedded
+        title:
+          type: ["string", "null"]
+          description: Page title if available
+        favicon:
+          type: ["string", "null"]
+          description: Favicon URL if available
+    ScreenshotRequest:
+      type: object
+      required: [url]
+      properties:
+        url:
+          type: string
+    UrlMeta:
+      type: object
+      required: [url, title, favicon, canEmbed]
+      properties:
+        url:
+          type: string
+        title:
+          type: ["string", "null"]
+        favicon:
+          type: ["string", "null"]
+        canEmbed:
+          type: boolean
+    Bookmark:
+      type: object
+      required: [id, url, title, createdAt]
+      properties:
+        id:
+          type: integer
+        url:
+          type: string
+        title:
+          type: string
+        favicon:
+          type: ["string", "null"]
+        createdAt:
+          type: string
+    BookmarkInput:
+      type: object
+      required: [url, title]
+      properties:
+        url:
+          type: string
+        title:
+          type: string
+        favicon:
+          type: ["string", "null"]
+    HistoryEntry:
+      type: object
+      required: [id, url, title, visitedAt]
+      properties:
+        id:
+          type: integer
+        url:
+          type: string
+        title:
+          type: string
+        favicon:
+          type: ["string", "null"]
+        visitedAt:
+          type: string
+    HistoryInput:
+      type: object
+      required: [url, title]
+      properties:
+        url:
+          type: string
+        title:
+          type: string
+        favicon:
+          type: ["string", "null"]
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
