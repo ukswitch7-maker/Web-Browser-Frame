@@ -355,7 +355,6 @@ export default function BrowserHome() {
               src={proxyData ? `/api/proxy/content?url=${encodeURIComponent(activeUrl)}` : "about:blank"}
               className={`w-full h-full border-none bg-white transition-opacity duration-300 ${isNavigating ? 'opacity-50' : 'opacity-100'}`}
               title="Browser Viewport"
-              sandbox="allow-same-origin allow-scripts allow-forms allow-popups"
             />
           )}
         </div>

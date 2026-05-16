@@ -370,25 +370,10 @@ async function handleProxyContent(req: any, res: any) {
     const isCfChallenge = html.includes("cf_chl_opt") || html.includes("challenges.cloudflare.com") || (response.status === 403 && html.includes("cloudflare"));
     const isBotBlocked = html.includes("Just a moment") || html.includes("Checking if the site connection is secure") || html.includes("DDoS protection by");
     if (isCfChallenge || isBotBlocked) {
-      const blocked = `<!DOCTYPE html><html><head><title>Protected</title><style>
-        body { font-family: system-ui, sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; background: #0f172a; color: #94a3b8; }
-        .box { text-align: center; padding: 2rem; max-width: 420px; }
-        .icon { font-size: 3rem; margin-bottom: 1rem; }
-        h2 { color: #f1f5f9; margin-bottom: 0.5rem; font-size: 1.2rem; }
-        p { font-size: 0.875rem; line-height: 1.6; margin: 0.5rem 0; }
-        a { display:inline-block; margin-top:1rem; padding: 0.5rem 1.25rem; background: #0ea5e9; color: #fff; border-radius: 6px; text-decoration: none; font-size: 0.875rem; }
-        a:hover { background: #0284c7; }
-        .tag { display:inline-block; margin-top:0.75rem; padding: 0.2rem 0.6rem; background: #1e293b; border-radius: 9999px; font-size: 0.7rem; letter-spacing: 0.05em; text-transform: uppercase; color: #64748b; }
-      </style></head><body><div class="box">
-        <div class="icon">&#x1F6E1;</div>
-        <h2>This site is bot-protected</h2>
-        <p>This website uses Cloudflare or similar bot protection that requires a real browser to solve a challenge — it can't be accessed through a server-side proxy.</p>
-        <p>This is a security measure by the site owner, not a bug in WebBox.</p>
-        <a href="${url}" target="_top">Open directly in new tab &rarr;</a>
-        <br><span class="tag">Cloudflare / Bot Protection Detected</span>
-      </div></body></html>`;
-      res.setHeader("Content-Type", "text/html; charset=utf-8");
-      res.send(blocked);
+      // Redirect the iframe to the real URL so the user's browser can solve
+      // the Cloudflare challenge natively — server-side proxies can't do this,
+      // but the user's real browser can.
+      res.redirect(302, url);
       return;
     }
 
