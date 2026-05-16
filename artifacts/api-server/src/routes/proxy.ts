@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { db } from "@workspace/db";
-import { bookmarksTable, historyTable } from "@workspace/db";
+import { bookmarksTable, historyTable, macrosTable } from "@workspace/db";
 import { eq, desc } from "drizzle-orm";
 import { z } from "zod";
 
@@ -111,26 +111,54 @@ router.post("/proxy/screenshot", async (req, res) => {
   res.json({ url, ...meta });
 });
 
+// Check if a URL is a Cloudflare endpoint that should NOT be proxied
+function isCfEndpoint(href: string, base: URL): boolean {
+  try {
+    const abs = new URL(href, base.href);
+    if (abs.hostname === "challenges.cloudflare.com") return true;
+    if (abs.pathname.startsWith("/cdn-cgi/")) return true;
+  } catch {}
+  return false;
+}
+
 function makeProxyUrl(href: string, base: URL): string {
   try {
     const abs = new URL(href, base.href).href;
+    // Don't proxy Cloudflare challenge endpoints — let the browser connect directly
+    if (isCfEndpoint(href, base)) return abs;
     return `/api/proxy/content?url=${encodeURIComponent(abs)}`;
   } catch {
     return href;
   }
 }
 
-function buildInjectedScript(base: URL): string {
+function buildInjectedScript(base: URL, macroScripts: string[] = []): string {
   const baseHref = base.href;
   const baseOrigin = base.origin;
+  const baseHost = base.host;
+
+  const macroBlock = macroScripts.length > 0
+    ? macroScripts.map(s => `try { (function(){\n${s}\n})(); } catch(e) { console.warn('[WebBox macro error]', e); }`).join("\n")
+    : "";
+
   return `<script>
 (function() {
   var __BASE = ${JSON.stringify(baseHref)};
   var __ORIGIN = ${JSON.stringify(baseOrigin)};
+  var __HOST = ${JSON.stringify(baseHost)};
   // Use location.origin so the proxy URL is always absolute against OUR server,
   // not against the <base href> of the proxied site.
   var __PROXY_HOST = location.origin;
   var __PROXY = __PROXY_HOST + '/api/proxy/content?url=';
+
+  function isCfEndpoint(s) {
+    try {
+      var u = new URL(s, __BASE);
+      if (u.hostname === 'challenges.cloudflare.com') return true;
+      if (u.pathname.indexOf('/cdn-cgi/') === 0) return true;
+    } catch(e) {}
+    return false;
+  }
 
   function toProxy(url) {
     if (!url) return url;
@@ -139,6 +167,10 @@ function buildInjectedScript(base: URL): string {
     // Already proxied
     if (s.indexOf('/api/proxy/') !== -1 && s.indexOf(__PROXY_HOST) !== -1) return s;
     if (s.startsWith('/api/proxy/')) return __PROXY_HOST + s;
+    // Cloudflare challenge endpoints go direct (not through proxy)
+    if (isCfEndpoint(s)) {
+      try { return new URL(s, __BASE).href; } catch(e) { return s; }
+    }
     try {
       var abs = new URL(s, __BASE).href;
       return __PROXY + encodeURIComponent(abs);
@@ -202,20 +234,42 @@ function buildInjectedScript(base: URL): string {
     }
     return _replace.call(this, state, title, url);
   };
+
+  // Run macros after page is ready
+  ${macroBlock ? `
+  function runMacros() {
+    ${macroBlock}
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function() { setTimeout(runMacros, 500); });
+  } else {
+    setTimeout(runMacros, 500);
+  }
+  window.addEventListener('load', function() { setTimeout(runMacros, 1000); });
+  ` : ""}
 })();
 </script>`;
 }
 
-function rewriteHtml(html: string, baseUrl: URL): string {
-  // Remove existing base tags (we don't set one — the document's base stays as
-  // our proxy URL so path-absolute /api/proxy/content?url=... resolves correctly)
+function injectMacroScript(script: string): string {
+  return `
+(function() {
+  'use strict';
+  function _webboxNotify(text, variant) {
+    window.parent.postMessage({ type: 'WEBBOX_TOAST', text: text, variant: variant || 'success' }, '*');
+  }
+  ${script}
+})();`;
+}
+
+function rewriteHtml(html: string, baseUrl: URL, macroScripts: string[] = []): string {
+  // Remove existing base tags
   html = html.replace(/<base[^>]*>/gi, "");
 
-  // Build interceptor script
-  const injected = buildInjectedScript(baseUrl);
+  // Build interceptor script with macros embedded
+  const injected = buildInjectedScript(baseUrl, macroScripts);
 
-  // Inject interceptor right after <head> (NO base href — let the browser use
-  // the document URL as base so /api/proxy/content?url=... resolves to our server)
+  // Inject interceptor right after <head>
   html = html.replace(/(<head[^>]*>)/i, `$1${injected}`);
 
   // Rewrite <script src="...">
@@ -261,32 +315,28 @@ function rewriteHtml(html: string, baseUrl: URL): string {
     return `${pre}src=${q}${makeProxyUrl(src, baseUrl)}${q}`;
   });
 
-  // Rewrite <iframe src>
-  html = html.replace(/(<iframe[^>]+)src=(["'])([^"']+)\2/gi, (m, pre, q, src) => {
-    if (src.startsWith('data:') || src.startsWith('about:') || src.startsWith('javascript:')) return m;
-    return `${pre}src=${q}${makeProxyUrl(src, baseUrl)}${q}`;
-  });
-
   // Rewrite <form action="...">
   html = html.replace(/(<form[^>]+)action=(["'])([^"']+)\2/gi, (m, pre, q, action) => {
+    if (action.startsWith('javascript:') || action === '#') return m;
     return `${pre}action=${q}${makeProxyUrl(action, baseUrl)}${q}`;
   });
 
-  // Rewrite <a href="..."> to go through proxy (non-anchor links)
-  html = html.replace(/(<a\s[^>]*)href=(["'])([^"'#][^"']*)\2/gi, (m, pre, q, href) => {
-    if (href.startsWith('javascript:') || href.startsWith('mailto:') || href.startsWith('tel:')) return m;
+  // Rewrite <a href="...">
+  html = html.replace(/(<a[^>]+)href=(["'])([^"']+)\2/gi, (m, pre, q, href) => {
+    if (href.startsWith('javascript:') || href === '#' || href.startsWith('mailto:') || href.startsWith('tel:')) return m;
+    if (href.startsWith('data:')) return m;
     return `${pre}href=${q}${makeProxyUrl(href, baseUrl)}${q}`;
   });
 
-  // Rewrite url(...) in inline style attributes
-  html = html.replace(/style=(["'])[^"']*(url\([^)]+\))[^"']*\1/gi, (m) => {
+  // Rewrite inline style url() references
+  html = html.replace(/(<[^>]+style=(["'])[^"']*url\([^)]+\)[^"']*\2)/gi, (m) => {
     return m.replace(/url\((['"]?)([^'")\s]+)\1\)/g, (um: string, q2: string, u: string) => {
       if (u.startsWith('data:')) return um;
       return `url(${q2}${makeProxyUrl(u, baseUrl)}${q2})`;
     });
   });
 
-  // Rewrite url(...) in <style> blocks
+  // Rewrite <style> blocks
   html = html.replace(/(<style[^>]*>)([\s\S]*?)(<\/style>)/gi, (m, open, css, close) => {
     const rewrittenCss = css.replace(/url\((['"]?)([^'")\s]+)\1\)/g, (um: string, q2: string, u: string) => {
       if (u.startsWith('data:')) return um;
@@ -297,6 +347,88 @@ function rewriteHtml(html: string, baseUrl: URL): string {
 
   return html;
 }
+
+// Load all enabled macros from the database
+async function loadEnabledMacros(): Promise<{ urlPattern: string; script: string }[]> {
+  try {
+    const macros = await db
+      .select({ urlPattern: macrosTable.urlPattern, script: macrosTable.script })
+      .from(macrosTable)
+      .where(eq(macrosTable.enabled, true));
+    return macros;
+  } catch {
+    return [];
+  }
+}
+
+// Find macros matching the given URL
+function findMatchingMacros(url: string, macros: { urlPattern: string; script: string }[]): string[] {
+  return macros
+    .filter(m => {
+      try {
+        const pattern = m.urlPattern.trim();
+        // Support glob-style wildcards and plain hostname matches
+        if (pattern.includes("*")) {
+          const regex = new RegExp("^" + pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$");
+          return regex.test(url);
+        }
+        return url.includes(pattern);
+      } catch {
+        return false;
+      }
+    })
+    .map(m => injectMacroScript(m.script));
+}
+
+// Seed the default playmogo.com auto-play macro if no macros exist
+async function seedDefaultMacros() {
+  try {
+    const existing = await db.select({ id: macrosTable.id }).from(macrosTable).limit(1);
+    if (existing.length === 0) {
+      await db.insert(macrosTable).values({
+        title: "PlayMogo Auto-Play",
+        urlPattern: "playmogo.com",
+        script: `// Auto-click the Video.js play button and notify WebBox
+function tryClickPlay() {
+  var btn = document.querySelector('.vjs-big-play-button') ||
+            document.querySelector('.vjs-big-play-button > .vjs-icon-placeholder');
+  if (btn) {
+    var parent = btn.closest('.vjs-big-play-button') || btn;
+    parent.click();
+    _webboxNotify('Video Play Successfully', 'success');
+    return true;
+  }
+  // Also try native video element
+  var video = document.querySelector('video');
+  if (video && video.paused) {
+    video.play().then(function() {
+      _webboxNotify('Video Play Successfully', 'success');
+    }).catch(function() {});
+    return true;
+  }
+  return false;
+}
+if (!tryClickPlay()) {
+  var _obs = new MutationObserver(function() {
+    if (tryClickPlay()) _obs.disconnect();
+  });
+  if (document.body) {
+    _obs.observe(document.body, { childList: true, subtree: true });
+  }
+  setTimeout(tryClickPlay, 1500);
+  setTimeout(tryClickPlay, 3000);
+  setTimeout(tryClickPlay, 6000);
+}`,
+        enabled: true,
+      });
+    }
+  } catch {
+    // Table may not exist yet during first boot; ignore
+  }
+}
+
+// Run seed once at startup (non-blocking)
+seedDefaultMacros().catch(() => {});
 
 async function handleProxyContent(req: any, res: any) {
   const rawUrl = req.query.url as string;
@@ -339,7 +471,6 @@ async function handleProxyContent(req: any, res: any) {
     res.setHeader("Content-Security-Policy", "default-src * 'unsafe-inline' 'unsafe-eval' data: blob:;");
 
     if (contentType.includes("text/css")) {
-      // Rewrite url() references inside CSS files
       let css = await response.text();
       const finalUrl2 = response.url || url;
       const cssBase = new URL(finalUrl2);
@@ -354,7 +485,6 @@ async function handleProxyContent(req: any, res: any) {
     }
 
     if (!contentType.includes("text/html")) {
-      // Pass through binary/JS resources
       res.setHeader("Content-Type", contentType);
       res.setHeader("Access-Control-Allow-Origin", "*");
       const buffer = Buffer.from(await response.arrayBuffer());
@@ -366,18 +496,23 @@ async function handleProxyContent(req: any, res: any) {
     const finalUrl = response.url || url;
     const baseUrl = new URL(finalUrl);
 
-    // Detect bot-protection / challenge pages (Cloudflare, etc.)
+    // Detect Cloudflare / bot-protection challenge pages
     const isCfChallenge = html.includes("cf_chl_opt") || html.includes("challenges.cloudflare.com") || (response.status === 403 && html.includes("cloudflare"));
     const isBotBlocked = html.includes("Just a moment") || html.includes("Checking if the site connection is secure") || html.includes("DDoS protection by");
+
     if (isCfChallenge || isBotBlocked) {
-      // Redirect the iframe to the real URL so the user's browser can solve
-      // the Cloudflare challenge natively — server-side proxies can't do this,
-      // but the user's real browser can.
+      // Redirect the iframe to the real URL so the user's browser solves the
+      // Cloudflare challenge natively. After the challenge is complete, the
+      // real page loads in the iframe.
       res.redirect(302, url);
       return;
     }
 
-    html = rewriteHtml(html, baseUrl);
+    // Load and inject matching macros
+    const allMacros = await loadEnabledMacros();
+    const matchingScripts = findMatchingMacros(finalUrl, allMacros);
+
+    html = rewriteHtml(html, baseUrl, matchingScripts);
 
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.send(html);
@@ -401,6 +536,78 @@ async function handleProxyContent(req: any, res: any) {
 
 router.get("/proxy/content", handleProxyContent);
 router.post("/proxy/content", handleProxyContent);
+
+// ─── Macros API ──────────────────────────────────────────────────────────────
+
+const macroInputSchema = z.object({
+  title: z.string().min(1),
+  urlPattern: z.string().min(1),
+  script: z.string().min(1),
+  enabled: z.boolean().optional().default(true),
+});
+
+const macroToggleSchema = z.object({ enabled: z.boolean() });
+
+router.get("/proxy/macros", async (req, res) => {
+  const macros = await db
+    .select()
+    .from(macrosTable)
+    .orderBy(desc(macrosTable.createdAt));
+  res.json(macros.map(m => ({ ...m, createdAt: m.createdAt.toISOString() })));
+});
+
+router.post("/proxy/macros", async (req, res) => {
+  const parsed = macroInputSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "title, urlPattern, and script are required" });
+    return;
+  }
+  const [macro] = await db
+    .insert(macrosTable)
+    .values({
+      title: parsed.data.title,
+      urlPattern: parsed.data.urlPattern,
+      script: parsed.data.script,
+      enabled: parsed.data.enabled ?? true,
+    })
+    .returning();
+  res.status(201).json({ ...macro, createdAt: macro.createdAt.toISOString() });
+});
+
+router.patch("/proxy/macros/:id", async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (isNaN(id)) {
+    res.status(400).json({ error: "Invalid id" });
+    return;
+  }
+  const parsed = macroToggleSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "enabled (boolean) is required" });
+    return;
+  }
+  const [macro] = await db
+    .update(macrosTable)
+    .set({ enabled: parsed.data.enabled })
+    .where(eq(macrosTable.id, id))
+    .returning();
+  if (!macro) {
+    res.status(404).json({ error: "Macro not found" });
+    return;
+  }
+  res.json({ ...macro, createdAt: macro.createdAt.toISOString() });
+});
+
+router.delete("/proxy/macros/:id", async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (isNaN(id)) {
+    res.status(400).json({ error: "Invalid id" });
+    return;
+  }
+  await db.delete(macrosTable).where(eq(macrosTable.id, id));
+  res.status(204).send();
+});
+
+// ─── Bookmarks API ───────────────────────────────────────────────────────────
 
 router.get("/proxy/bookmarks", async (req, res) => {
   const bookmarks = await db
@@ -442,6 +649,8 @@ router.delete("/proxy/bookmarks/:id", async (req, res) => {
   await db.delete(bookmarksTable).where(eq(bookmarksTable.id, id));
   res.status(204).send();
 });
+
+// ─── History API ─────────────────────────────────────────────────────────────
 
 const historyInputSchema = z.object({
   url: z.string().min(1),
